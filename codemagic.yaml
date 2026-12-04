@@ -38,6 +38,32 @@ workflows:
             -project "$XCODE_PROJECT" \
             -scheme  "$XCODE_SCHEME"
 
+      - name: Build for testing
+        script: |
+          set -e
+          # Build both the app and the UI test bundle for the simulator.
+          # We use build-for-testing so the app .app lands in the standard
+          # derived data path that xcodebuild test-without-building expects.
+          xcodebuild build-for-testing \
+            -project "$XCODE_PROJECT" \
+            -scheme RememberPillsUITests \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath build/uitest \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcpretty || true
+
+          # Confirm the app was produced
+          APP_PATH="$(find build/uitest -name 'RememberPills.app' \
+            -not -path '*/Index.noindex/*' | head -1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: RememberPills.app not found"
+            find build/uitest -name '*.app' || true
+            exit 1
+          fi
+          echo "App built at: $APP_PATH"
+
       - name: Run UI test and capture paywall screenshot
         script: |
           set -e
@@ -76,22 +102,16 @@ workflows:
 
           echo "Using simulator UDID: $SIM_UDID"
 
-          # ── 2. Run the UI test via xcodebuild test ────────────────────────────
-          # xcodebuild test uses the XCTest harness to launch the app — it does
-          # NOT go through SBMainWorkspace/SpringBoard, so the headless CI
-          # denial never fires. The test takes an XCUIScreen screenshot and
-          # attaches it to the test results bundle.
+          # ── 2. Run the UI test via xcodebuild test-without-building ─────────────
+          # Uses the XCTest harness — bypasses SBMainWorkspace entirely.
           mkdir -p build/uitest_results
 
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project "$XCODE_PROJECT" \
             -scheme RememberPillsUITests \
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -derivedDataPath build/uitest \
             -resultBundlePath build/uitest_results/results.xcresult \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
             | xcpretty || true
 
           echo "Test run complete. Extracting screenshot from result bundle..."
