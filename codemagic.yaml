@@ -134,14 +134,20 @@ workflows:
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
 
           # ── 5. Launch with the paywall override flag ──────────────────────────
-          xcrun simctl launch --console-pty "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL &
-          LAUNCH_PID=$!
-          sleep 2
-          # If launch process is still running (console-pty), that's fine — kill it
-          kill $LAUNCH_PID 2>/dev/null || true
+          # Launch normally (no --console-pty) so it foregrounds in the simulator
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL
+          echo "App launched — waiting for paywall to render..."
 
-          # ── 6. Wait for the UI to fully render ───────────────────────────────
-          sleep 5
+          # ── 6. Wait for the app process to appear, then let SwiftUI render ───
+          for i in $(seq 1 20); do
+            RUNNING=$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null \
+              | grep -c "com.rememberpills.app" || true)
+            echo "  App process check ($i/20): running=$RUNNING"
+            if [ "$RUNNING" -gt "0" ]; then break; fi
+            sleep 1
+          done
+          # Give SwiftUI extra time to finish rendering the paywall view
+          sleep 10
 
           # ── 7. Capture screenshot ─────────────────────────────────────────────
           mkdir -p screenshots
