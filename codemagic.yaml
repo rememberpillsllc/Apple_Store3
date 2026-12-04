@@ -42,25 +42,28 @@ workflows:
         script: |
           set -e
           # Build both the app and the UI test bundle for the simulator.
+          # -sdk iphonesimulator forces BOTH the main app AND the test runner
+          # to land in Debug-iphonesimulator/, which is exactly where the
+          # generated .xctestrun file expects them.
           xcodebuild build-for-testing \
             -project "$XCODE_PROJECT" \
             -scheme RememberPillsUITests \
             -destination "platform=iOS Simulator,name=iPhone 16 Pro Max" \
+            -sdk iphonesimulator \
             -derivedDataPath build/uitest \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             | xcpretty || true
 
-          echo "=== Searching for built products ==="
-          find build/uitest/Build -name '*.app' 2>/dev/null || echo "No .app found"
-          find build/uitest/Build -name '*.xctestrun' 2>/dev/null || echo "No .xctestrun found"
-          echo "=== Build/Products full listing ==="
-          find build/uitest/Build/Products -maxdepth 3 2>/dev/null || echo "Products dir missing"
-          echo "=== xctestrun contents ==="
+          echo "=== Verify both apps landed in Debug-iphonesimulator ==="
+          ls -la build/uitest/Build/Products/Debug-iphonesimulator/ 2>/dev/null || echo "Debug-iphonesimulator missing"
+          echo "=== xctestrun TestHostPath check ==="
           XCTESTRUN="$(find build/uitest/Build/Products -name '*.xctestrun' | head -1)"
           if [ -n "$XCTESTRUN" ]; then
-            cat "$XCTESTRUN" | grep -A2 -i "TestHostPath\|AppBundlePath\|BlueprintName" | head -40 || true
+            echo "xctestrun: $XCTESTRUN"
+            grep -A1 "TestHostPath\|AppBundlePath" "$XCTESTRUN" | head -20 || true
           fi
 
       - name: Run UI test and capture paywall screenshot
