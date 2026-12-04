@@ -95,18 +95,48 @@ workflows:
             | xcpretty || true
 
           echo "Test run complete. Extracting screenshot from result bundle..."
-
-          # ── 3. Extract the screenshot from the .xcresult bundle ───────────────
-          # XCTAttachment screenshots are stored inside the result bundle.
-          # xcresulttool exports them as PNGs.
           mkdir -p screenshots
 
-          # Get the list of attachments in the result bundle
+          # ── 3. Dump full xcresult JSON for debugging ───────────────────────────
           xcrun xcresulttool get \
             --path build/uitest_results/results.xcresult \
-            --format json 2>/dev/null \
-            | python3 -c "
+            --format json 2>/dev/null > /tmp/xcresult_full.json || true
+          echo "xcresult JSON size: $(wc -c < /tmp/xcresult_full.json) bytes"
+
+          # ── 4. Find all attachment payload IDs ────────────────────────────────
+          python3 -c "
           import sys, json
+
+          with open('/tmp/xcresult_full.json') as f:
+              data = json.load(f)
+
+          def find_attachments(obj, results, depth=0):
+              if isinstance(obj, dict):
+                  t = obj.get('_type', {}).get('_name', '')
+                  if t == 'ActionTestAttachment':
+                      results.append(obj)
+                  for v in obj.values():
+                      find_attachments(v, results, depth+1)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      find_attachments(item, results, depth+1)
+
+          attachments = []
+          find_attachments(data, attachments)
+          print(f'Found {len(attachments)} attachments')
+          for a in attachments:
+              ref = a.get('payloadRef', {}).get('id', '')
+              name = a.get('name', 'unknown')
+              uti = a.get('uniformTypeIdentifier', '')
+              print(f'  ref={ref!r}  name={name!r}  uti={uti!r}')
+          " 2>&1 || echo "Python extraction failed"
+
+          # ── 5. Export each attachment via xcresulttool ────────────────────────
+          python3 -c "
+          import sys, json, subprocess, os
+
+          with open('/tmp/xcresult_full.json') as f:
+              data = json.load(f)
 
           def find_attachments(obj, results):
               if isinstance(obj, dict):
@@ -118,35 +148,34 @@ workflows:
                   for item in obj:
                       find_attachments(item, results)
 
-          data = json.load(sys.stdin)
           attachments = []
           find_attachments(data, attachments)
-          for a in attachments:
+
+          os.makedirs('screenshots', exist_ok=True)
+          for i, a in enumerate(attachments):
               ref = a.get('payloadRef', {}).get('id', '')
-              name = a.get('name', 'attachment')
-              if ref:
-                  print(f'{ref}\t{name}')
-          " > /tmp/attachment_ids.txt || true
+              name = a.get('name', f'attachment_{i}')
+              if not ref:
+                  print(f'Skipping attachment {i} (no ref): {name}')
+                  continue
+              out = f'screenshots/paywall_screenshot.png' if i == 0 else f'screenshots/attachment_{i}.png'
+              print(f'Exporting ref={ref!r} to {out}')
+              r = subprocess.run([
+                  'xcrun', 'xcresulttool', 'export',
+                  '--path', 'build/uitest_results/results.xcresult',
+                  '--id', ref,
+                  '--output-path', out,
+                  '--type', 'file'
+              ], capture_output=True, text=True)
+              print(f'  stdout: {r.stdout.strip()}')
+              print(f'  stderr: {r.stderr.strip()}')
+              print(f'  rc: {r.returncode}')
+              if os.path.exists(out):
+                  print(f'  size: {os.path.getsize(out)} bytes')
+          " 2>&1 || echo "Export script failed"
 
-          echo "Attachments found:"
-          cat /tmp/attachment_ids.txt || echo "(none)"
-
-          # Export the first (paywall) attachment
-          ATTACHMENT_REF="$(awk 'NR==1{print $1}' /tmp/attachment_ids.txt)"
-          if [ -n "$ATTACHMENT_REF" ]; then
-            xcrun xcresulttool export \
-              --path build/uitest_results/results.xcresult \
-              --id "$ATTACHMENT_REF" \
-              --output-path screenshots/paywall_screenshot.png \
-              --type file
-            echo "Screenshot exported:"
-            ls -lh screenshots/paywall_screenshot.png
-          else
-            echo "WARNING: No attachment ref found — falling back to simctl screenshot"
-            # Simulator should still be booted from the test run
-            xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png || true
-            ls -lh screenshots/paywall_screenshot.png || true
-          fi
+          echo "--- screenshots dir ---"
+          ls -lh screenshots/ || echo "(empty)"
 
           # ── 4. Clean up ───────────────────────────────────────────────────────
           xcrun simctl shutdown "$SIM_UDID" || true
