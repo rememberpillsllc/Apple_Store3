@@ -69,14 +69,13 @@ workflows:
 
           APP_PATH="$(cat /tmp/rp_app_path.txt)"
 
-          # ── 1. Find or boot the target simulator ──────────────────────────────
+          # ── 1. Find the target simulator UDID ────────────────────────────────
           SIM_UDID="$(xcrun simctl list devices available -j \
             | python3 -c "
           import sys, json
           data = json.load(sys.stdin)
           target = '$SIM_NAME'
           found = None
-          # Search all runtime buckets
           for runtime, devices in data.get('devices', {}).items():
               if 'iOS' not in runtime:
                   continue
@@ -86,7 +85,6 @@ workflows:
                       break
               if found:
                   break
-          # Fallback: first available iPhone
           if not found:
               for runtime, devices in data.get('devices', {}).items():
                   if 'iOS' not in runtime:
@@ -105,44 +103,53 @@ workflows:
 
           echo "Using simulator UDID: $SIM_UDID"
 
-          # ── 2. Boot the simulator (no-op if already booted) ──────────────────
+          # ── 2. Open Simulator.app first — this initialises SBMainWorkspace ───
+          # Without this, simctl launch is denied on headless CI runners.
+          open -a Simulator
+          sleep 8
+
+          # ── 3. Boot the simulator ─────────────────────────────────────────────
           xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
-          # Wait for it to reach Booted state (up to 60 s)
-          for i in $(seq 1 30); do
+
+          # Wait up to 90 s for Booted state
+          for i in $(seq 1 45); do
             STATE="$(xcrun simctl list devices -j \
               | python3 -c "
-          import sys,json,os
+          import sys,json
           d=json.load(sys.stdin)
-          udid=os.environ.get('SIM_UDID','$SIM_UDID')
           for _,devs in d.get('devices',{}).items():
               for dev in devs:
-                  if dev['udid']==udid:
+                  if dev['udid']=='$SIM_UDID':
                       print(dev.get('state',''))
           " 2>/dev/null || echo "Unknown")"
-            echo "  Simulator state: $STATE"
+            echo "  Simulator state ($i/45): $STATE"
             if [ "$STATE" = "Booted" ]; then break; fi
             sleep 2
           done
-          export SIM_UDID
 
-          # ── 3. Install the app ────────────────────────────────────────────────
+          # Extra settle time for SBMainWorkspace to be fully ready
+          sleep 5
+
+          # ── 4. Install the app ────────────────────────────────────────────────
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
 
-          # ── 4. Launch with the paywall override flag ──────────────────────────
-          # -UI_TESTING_PAYWALL tells StoreManager to skip the real StoreKit fetch
-          # and immediately render PaywallView with a mock $1.99 price.
-          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL
+          # ── 5. Launch with the paywall override flag ──────────────────────────
+          xcrun simctl launch --console-pty "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL &
+          LAUNCH_PID=$!
+          sleep 2
+          # If launch process is still running (console-pty), that's fine — kill it
+          kill $LAUNCH_PID 2>/dev/null || true
 
-          # ── 5. Wait for the UI to settle ──────────────────────────────────────
-          sleep 4
+          # ── 6. Wait for the UI to fully render ───────────────────────────────
+          sleep 5
 
-          # ── 6. Capture screenshot ─────────────────────────────────────────────
+          # ── 7. Capture screenshot ─────────────────────────────────────────────
           mkdir -p screenshots
           xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png
           echo "Screenshot saved: screenshots/paywall_screenshot.png"
           ls -lh screenshots/paywall_screenshot.png
 
-          # ── 7. Shut simulator down ────────────────────────────────────────────
+          # ── 8. Shut simulator down ────────────────────────────────────────────
           xcrun simctl shutdown "$SIM_UDID" || true
 
     artifacts:
