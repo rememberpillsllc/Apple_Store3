@@ -55,9 +55,13 @@ workflows:
           echo "=== Searching for built products ==="
           find build/uitest/Build -name '*.app' 2>/dev/null || echo "No .app found"
           find build/uitest/Build -name '*.xctestrun' 2>/dev/null || echo "No .xctestrun found"
-          echo "=== Build/Products contents ==="
-          ls -la build/uitest/Build/Products/ 2>/dev/null || echo "Products dir missing"
-          ls -la build/uitest/Build/Products/Debug-iphonesimulator/ 2>/dev/null || echo "Debug-iphonesimulator dir missing"
+          echo "=== Build/Products full listing ==="
+          find build/uitest/Build/Products -maxdepth 3 2>/dev/null || echo "Products dir missing"
+          echo "=== xctestrun contents ==="
+          XCTESTRUN="$(find build/uitest/Build/Products -name '*.xctestrun' | head -1)"
+          if [ -n "$XCTESTRUN" ]; then
+            cat "$XCTESTRUN" | grep -A2 -i "TestHostPath\|AppBundlePath\|BlueprintName" | head -40 || true
+          fi
 
       - name: Run UI test and capture paywall screenshot
         script: |
