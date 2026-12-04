@@ -128,67 +128,18 @@ workflows:
               | xcpretty || true
           fi
 
-          echo "Test run complete. Extracting screenshot from result bundle..."
+          echo "Test run complete. Collecting screenshot..."
           mkdir -p screenshots
 
-          XCRESULT="build/uitest_results/results.xcresult"
-          echo "xcresult path: $XCRESULT"
-          ls -la "$XCRESULT" 2>/dev/null || echo "xcresult bundle missing"
+          # The Swift test writes the PNG directly to /tmp/paywall_screenshot.png
+          # (bypassing xcresult attachment format entirely).
+          echo "/tmp/paywall_screenshot.png size: $(wc -c < /tmp/paywall_screenshot.png 2>/dev/null || echo 'missing') bytes"
 
-          # ── 3. Write Python diagnostic+extract script via printf ─────────────
-          mkdir -p /tmp/rp
-          printf 'import json,subprocess,os,sys\n' > /tmp/rp/x.py
-          printf 'xcr=sys.argv[1]\n' >> /tmp/rp/x.py
-          printf 'try:\n' >> /tmp/rp/x.py
-          printf '    d=json.load(open("/tmp/xcr.json"))\n' >> /tmp/rp/x.py
-          printf 'except Exception as e:\n' >> /tmp/rp/x.py
-          printf '    print("JSON err",e);sys.exit(0)\n' >> /tmp/rp/x.py
-          printf 'names=set()\n' >> /tmp/rp/x.py
-          printf 'atts=[]\n' >> /tmp/rp/x.py
-          printf 'pays=[]\n' >> /tmp/rp/x.py
-          printf 'def w(o):\n' >> /tmp/rp/x.py
-          printf '    if isinstance(o,dict):\n' >> /tmp/rp/x.py
-          printf '        n=o.get("_type",{}).get("_name","")\n' >> /tmp/rp/x.py
-          printf '        if n:names.add(n)\n' >> /tmp/rp/x.py
-          printf '        if "payloadRef" in o or "payload" in o:pays.append(o)\n' >> /tmp/rp/x.py
-          printf '        if n=="ActionTestAttachment":atts.append(o)\n' >> /tmp/rp/x.py
-          printf '        [w(v) for v in o.values()]\n' >> /tmp/rp/x.py
-          printf '    elif isinstance(o,list):[w(i) for i in o]\n' >> /tmp/rp/x.py
-          printf 'w(d)\n' >> /tmp/rp/x.py
-          printf 'print("Types:",sorted(names))\n' >> /tmp/rp/x.py
-          printf 'print("payloadRef nodes:",len(pays))\n' >> /tmp/rp/x.py
-          printf '[print(" ",json.dumps(p)[:400]) for p in pays[:5]]\n' >> /tmp/rp/x.py
-          printf 'print("ActionTestAttachment nodes:",len(atts))\n' >> /tmp/rp/x.py
-          printf 'os.makedirs("screenshots",exist_ok=True)\n' >> /tmp/rp/x.py
-          printf 'for i,a in enumerate(atts):\n' >> /tmp/rp/x.py
-          printf '    ref=a.get("payloadRef",{}).get("id","")\n' >> /tmp/rp/x.py
-          printf '    if not ref:continue\n' >> /tmp/rp/x.py
-          printf '    out="screenshots/paywall_screenshot.png" if i==0 else "screenshots/att_"+str(i)+".png"\n' >> /tmp/rp/x.py
-          printf '    r=subprocess.run(["xcrun","xcresulttool","export","--path",xcr,"--id",ref,"--output-path",out,"--type","file"],capture_output=True,text=True)\n' >> /tmp/rp/x.py
-          printf '    print("export rc=",r.returncode,r.stderr[:120])\n' >> /tmp/rp/x.py
-          printf '    if os.path.exists(out):print("saved",os.path.getsize(out),"bytes",out)\n' >> /tmp/rp/x.py
-
-          # ── 4. Try xcresulttool get --legacy ──────────────────────────────────
-          echo "--- xcresulttool get --legacy ---"
-          xcrun xcresulttool get --path "$XCRESULT" --format json --legacy > /tmp/xcr.json 2>/tmp/xcr_err.txt || true
-          echo "JSON size: $(wc -c < /tmp/xcr.json) bytes  stderr: $(cat /tmp/xcr_err.txt)"
-
-          # ── 5. Run diagnostic + extract ───────────────────────────────────────
-          python3 /tmp/rp/x.py "$XCRESULT" 2>&1 || true
-
-          # ── 6. Direct file search inside xcresult bundle ──────────────────────
-          echo "--- All files inside xcresult bundle ---"
-          find "$XCRESULT" -type f 2>/dev/null | sort
-
-          # ── 7. Copy first non-plist non-json file if no screenshot yet ────────
-          if [ ! -s screenshots/paywall_screenshot.png ]; then
-            ATTACH="$(find "$XCRESULT" -type f ! -name '*.plist' ! -name '*.json' 2>/dev/null | head -1)"
-            if [ -n "$ATTACH" ]; then
-              cp "$ATTACH" screenshots/paywall_screenshot.png
-              echo "Fallback copy: $ATTACH -> screenshots/paywall_screenshot.png ($(wc -c < screenshots/paywall_screenshot.png) bytes)"
-            else
-              echo "No attachment files found in xcresult bundle"
-            fi
+          if [ -s /tmp/paywall_screenshot.png ]; then
+            cp /tmp/paywall_screenshot.png screenshots/paywall_screenshot.png
+            echo "SUCCESS: copied /tmp/paywall_screenshot.png -> screenshots/paywall_screenshot.png"
+          else
+            echo "ERROR: /tmp/paywall_screenshot.png not found or empty — test may have failed to write it"
           fi
 
           echo "--- screenshots dir ---"
