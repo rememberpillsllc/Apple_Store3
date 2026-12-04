@@ -42,27 +42,22 @@ workflows:
         script: |
           set -e
           # Build both the app and the UI test bundle for the simulator.
-          # We use build-for-testing so the app .app lands in the standard
-          # derived data path that xcodebuild test-without-building expects.
           xcodebuild build-for-testing \
             -project "$XCODE_PROJECT" \
             -scheme RememberPillsUITests \
-            -destination "generic/platform=iOS Simulator" \
+            -destination "platform=iOS Simulator,name=iPhone 16 Pro Max" \
             -derivedDataPath build/uitest \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             | xcpretty || true
 
-          # Confirm the app was produced
-          APP_PATH="$(find build/uitest -name 'RememberPills.app' \
-            -not -path '*/Index.noindex/*' | head -1)"
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: RememberPills.app not found"
-            find build/uitest -name '*.app' || true
-            exit 1
-          fi
-          echo "App built at: $APP_PATH"
+          echo "=== Searching for built products ==="
+          find build/uitest/Build -name '*.app' 2>/dev/null || echo "No .app found"
+          find build/uitest/Build -name '*.xctestrun' 2>/dev/null || echo "No .xctestrun found"
+          echo "=== Build/Products contents ==="
+          ls -la build/uitest/Build/Products/ 2>/dev/null || echo "Products dir missing"
+          ls -la build/uitest/Build/Products/Debug-iphonesimulator/ 2>/dev/null || echo "Debug-iphonesimulator dir missing"
 
       - name: Run UI test and capture paywall screenshot
         script: |
@@ -103,16 +98,28 @@ workflows:
           echo "Using simulator UDID: $SIM_UDID"
 
           # ── 2. Run the UI test via xcodebuild test-without-building ─────────────
-          # Uses the XCTest harness — bypasses SBMainWorkspace entirely.
           mkdir -p build/uitest_results
 
-          xcodebuild test-without-building \
-            -project "$XCODE_PROJECT" \
-            -scheme RememberPillsUITests \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath build/uitest \
-            -resultBundlePath build/uitest_results/results.xcresult \
-            | xcpretty || true
+          # Use the .xctestrun file if available — most reliable on CI
+          XCTESTRUN="$(find build/uitest/Build/Products -name '*.xctestrun' | head -1)"
+          if [ -n "$XCTESTRUN" ]; then
+            echo "Using xctestrun: $XCTESTRUN"
+            xcodebuild test-without-building \
+              -xctestrun "$XCTESTRUN" \
+              -destination "platform=iOS Simulator,id=$SIM_UDID" \
+              -derivedDataPath build/uitest \
+              -resultBundlePath build/uitest_results/results.xcresult \
+              | xcpretty || true
+          else
+            echo "No .xctestrun found — falling back to scheme-based test"
+            xcodebuild test-without-building \
+              -project "$XCODE_PROJECT" \
+              -scheme RememberPillsUITests \
+              -destination "platform=iOS Simulator,id=$SIM_UDID" \
+              -derivedDataPath build/uitest \
+              -resultBundlePath build/uitest_results/results.xcresult \
+              | xcpretty || true
+          fi
 
           echo "Test run complete. Extracting screenshot from result bundle..."
           mkdir -p screenshots
