@@ -8,6 +8,15 @@ private let dashboardURL = URL(string: "https://www.rememberpills.com/app-login.
 private let rememberPillsHosts: Set<String> = ["www.rememberpills.com", "rememberpills.com"]
 private let monthlyProductID = "com.rememberpills.app.monthly"
 
+// MARK: - UI Testing Helper
+
+/// When the app is launched with -UI_TESTING_PAYWALL 1 (e.g. from xcrun simctl),
+/// skip the real StoreKit fetch and show the paywall immediately with a mock price.
+/// This allows App Store Connect screenshot capture without a live sandbox environment.
+private var isPaywallScreenshotMode: Bool {
+    ProcessInfo.processInfo.arguments.contains("-UI_TESTING_PAYWALL")
+}
+
 // MARK: - Store Manager
 
 @MainActor
@@ -17,9 +26,20 @@ final class StoreManager: ObservableObject {
     @Published var isLoading = true
     @Published var purchaseError: String?
 
+    // Mock price shown in screenshot mode
+    var displayPriceOverride: String? = nil
+
     private var updateTask: Task<Void, Never>?
 
     init() {
+        if isPaywallScreenshotMode {
+            // Skip all StoreKit calls — show paywall immediately with a mock price
+            isLoading = false
+            isPurchased = false
+            displayPriceOverride = "$1.99"
+            return
+        }
+
         updateTask = Task {
             await listenForTransactions()
         }
@@ -143,9 +163,10 @@ struct PaywallView: View {
 
                 Spacer().frame(height: 40)
 
-                // Price
-                if let product = store.product {
-                    Text(product.displayPrice + " / month")
+                // Price — use override in screenshot mode, real product otherwise
+                let priceText: String? = store.displayPriceOverride ?? store.product.map { $0.displayPrice }
+                if let price = priceText {
+                    Text(price + " / month")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("Cancel anytime")
@@ -177,7 +198,7 @@ struct PaywallView: View {
                             .cornerRadius(14)
                     }
                 }
-                .disabled(store.isLoading || store.product == nil)
+                .disabled(store.isLoading || (store.product == nil && store.displayPriceOverride == nil))
                 .padding(.horizontal, 28)
 
                 // Error message
