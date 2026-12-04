@@ -38,36 +38,9 @@ workflows:
             -project "$XCODE_PROJECT" \
             -scheme  "$XCODE_SCHEME"
 
-      - name: Build app for simulator (Debug)
+      - name: Run UI test and capture paywall screenshot
         script: |
           set -e
-          # Build for the simulator — no signing needed
-          xcodebuild build \
-            -project      "$XCODE_PROJECT" \
-            -scheme       "$XCODE_SCHEME"  \
-            -configuration Debug           \
-            -sdk          iphonesimulator  \
-            -derivedDataPath build/sim     \
-            CODE_SIGN_IDENTITY=""          \
-            CODE_SIGNING_REQUIRED=NO       \
-            CODE_SIGNING_ALLOWED=NO        \
-            | xcpretty || true
-
-          # Confirm the .app was produced
-          APP_PATH="$(find build/sim -name 'RememberPills.app' -not -path '*/Index.noindex/*' | head -1)"
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: RememberPills.app not found in build/sim"
-            find build/sim -name '*.app' || true
-            exit 1
-          fi
-          echo "Built: $APP_PATH"
-          echo "$APP_PATH" > /tmp/rp_app_path.txt
-
-      - name: Boot simulator and capture paywall screenshot
-        script: |
-          set -e
-
-          APP_PATH="$(cat /tmp/rp_app_path.txt)"
 
           # ── 1. Find the target simulator UDID ────────────────────────────────
           SIM_UDID="$(xcrun simctl list devices available -j \
@@ -103,84 +76,79 @@ workflows:
 
           echo "Using simulator UDID: $SIM_UDID"
 
-          # ── 2. Open Simulator.app and wait until it's truly ready ─────────────
-          # The key: we can't just sleep — we must poll until the Simulator
-          # process and its SpringBoard are actually accepting connections.
-          # Strategy: open Simulator, boot our device, then poll simctl
-          # until the device shows Booted AND we can query its environment
-          # (which confirms the runtime is fully up and accepting RPC).
+          # ── 2. Run the UI test via xcodebuild test ────────────────────────────
+          # xcodebuild test uses the XCTest harness to launch the app — it does
+          # NOT go through SBMainWorkspace/SpringBoard, so the headless CI
+          # denial never fires. The test takes an XCUIScreen screenshot and
+          # attaches it to the test results bundle.
+          mkdir -p build/uitest_results
 
-          open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID"
-          echo "Opened Simulator.app targeting $SIM_UDID"
+          xcodebuild test \
+            -project "$XCODE_PROJECT" \
+            -scheme RememberPillsUITests \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/uitest \
+            -resultBundlePath build/uitest_results/results.xcresult \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcpretty || true
 
-          # Wait up to 120s for the device to reach Booted
-          BOOTED=false
-          for i in $(seq 1 60); do
-            STATE="$(xcrun simctl list devices -j \
-              | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          for _,devs in d.get('devices',{}).items():
-              for dev in devs:
-                  if dev['udid']=='$SIM_UDID':
-                      print(dev.get('state',''))
-          " 2>/dev/null || echo "Unknown")"
-            echo "  State ($i/60): $STATE"
-            if [ "$STATE" = "Booted" ]; then
-              BOOTED=true
-              break
-            fi
-            sleep 2
-          done
+          echo "Test run complete. Extracting screenshot from result bundle..."
 
-          if [ "$BOOTED" = "false" ]; then
-            echo "ERROR: Simulator never reached Booted state"
-            exit 1
+          # ── 3. Extract the screenshot from the .xcresult bundle ───────────────
+          # XCTAttachment screenshots are stored inside the result bundle.
+          # xcresulttool exports them as PNGs.
+          mkdir -p screenshots
+
+          # Get the list of attachments in the result bundle
+          xcrun xcresulttool get \
+            --path build/uitest_results/results.xcresult \
+            --format json 2>/dev/null \
+            | python3 -c "
+          import sys, json
+
+          def find_attachments(obj, results):
+              if isinstance(obj, dict):
+                  if obj.get('_type', {}).get('_name') == 'ActionTestAttachment':
+                      results.append(obj)
+                  for v in obj.values():
+                      find_attachments(v, results)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      find_attachments(item, results)
+
+          data = json.load(sys.stdin)
+          attachments = []
+          find_attachments(data, attachments)
+          for a in attachments:
+              ref = a.get('payloadRef', {}).get('id', '')
+              name = a.get('name', 'attachment')
+              if ref:
+                  print(f'{ref}\t{name}')
+          " > /tmp/attachment_ids.txt || true
+
+          echo "Attachments found:"
+          cat /tmp/attachment_ids.txt || echo "(none)"
+
+          # Export the first (paywall) attachment
+          ATTACHMENT_REF="$(awk 'NR==1{print $1}' /tmp/attachment_ids.txt)"
+          if [ -n "$ATTACHMENT_REF" ]; then
+            xcrun xcresulttool export \
+              --path build/uitest_results/results.xcresult \
+              --id "$ATTACHMENT_REF" \
+              --output-path screenshots/paywall_screenshot.png \
+              --type file
+            echo "Screenshot exported:"
+            ls -lh screenshots/paywall_screenshot.png
+          else
+            echo "WARNING: No attachment ref found — falling back to simctl screenshot"
+            # Simulator should still be booted from the test run
+            xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png || true
+            ls -lh screenshots/paywall_screenshot.png || true
           fi
 
-          # Now poll until SpringBoard is actually ready to accept app launches.
-          # We test by checking if the SpringBoard process appears in launchctl.
-          echo "Waiting for SpringBoard to be ready..."
-          for i in $(seq 1 30); do
-            SB=$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null \
-              | grep -c "SpringBoard" || true)
-            echo "  SpringBoard check ($i/30): count=$SB"
-            if [ "$SB" -gt "0" ]; then
-              echo "SpringBoard is ready."
-              break
-            fi
-            sleep 2
-          done
-
-          # Extra grace period for SBMainWorkspace to fully initialize
-          sleep 5
-
-          # ── 3. Install the app ────────────────────────────────────────────────
-          xcrun simctl install "$SIM_UDID" "$APP_PATH"
-          echo "App installed."
-
-          # ── 4. Launch with paywall override flag ──────────────────────────────
-          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL
-          echo "App launched with -UI_TESTING_PAYWALL"
-
-          # ── 5. Poll until app process appears, then wait for SwiftUI render ──
-          for i in $(seq 1 30); do
-            RUNNING=$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null \
-              | grep -c "com.rememberpills.app" || true)
-            echo "  App process ($i/30): running=$RUNNING"
-            if [ "$RUNNING" -gt "0" ]; then break; fi
-            sleep 1
-          done
-          echo "Waiting 12s for SwiftUI paywall to render..."
-          sleep 12
-
-          # ── 6. Capture screenshot ─────────────────────────────────────────────
-          mkdir -p screenshots
-          xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png
-          echo "Screenshot saved:"
-          ls -lh screenshots/paywall_screenshot.png
-
-          # ── 7. Clean up ───────────────────────────────────────────────────────
+          # ── 4. Clean up ───────────────────────────────────────────────────────
           xcrun simctl shutdown "$SIM_UDID" || true
 
     artifacts:
