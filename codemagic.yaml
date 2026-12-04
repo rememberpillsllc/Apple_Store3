@@ -135,89 +135,52 @@ workflows:
           echo "xcresult path: $XCRESULT"
           ls -la "$XCRESULT" 2>/dev/null || echo "xcresult bundle missing"
 
-          # ── 3. Try xcresulttool get with --legacy flag (Xcode 16+) ────────────
-          echo "--- Attempting xcresulttool get --legacy ---"
-          xcrun xcresulttool get \
-            --path "$XCRESULT" \
-            --format json \
-            --legacy \
-            > /tmp/xcresult_full.json 2>/tmp/xcresult_err.txt || true
-          echo "xcresult JSON size: $(wc -c < /tmp/xcresult_full.json) bytes"
-          echo "xcresult stderr: $(cat /tmp/xcresult_err.txt)"
+          # ── 3. Write extraction script to disk (avoids YAML heredoc issues) ───
+          mkdir -p /tmp/rp_scripts
+          printf '%s\n' \
+            'import json, subprocess, os, sys' \
+            'xcr = sys.argv[1]' \
+            'try:' \
+            '    data = json.load(open("/tmp/xcresult_full.json"))' \
+            'except Exception as e:' \
+            '    print("JSON load failed:", e); sys.exit(1)' \
+            'def find_att(obj, r):' \
+            '    if isinstance(obj, dict):' \
+            '        if obj.get("_type", {}).get("_name") == "ActionTestAttachment": r.append(obj)' \
+            '        [find_att(v, r) for v in obj.values()]' \
+            '    elif isinstance(obj, list): [find_att(i, r) for i in obj]' \
+            'atts = []' \
+            'find_att(data, atts)' \
+            'print("Found", len(atts), "attachments")' \
+            'os.makedirs("screenshots", exist_ok=True)' \
+            'for i, a in enumerate(atts):' \
+            '    ref = a.get("payloadRef", {}).get("id", "")' \
+            '    print(" att", i, "ref=" + repr(ref), "name=" + repr(a.get("name", "")))' \
+            '    if not ref: continue' \
+            '    out = "screenshots/paywall_screenshot.png" if i == 0 else "screenshots/att_" + str(i) + ".png"' \
+            '    r = subprocess.run(["xcrun","xcresulttool","export","--path",xcr,"--id",ref,"--output-path",out,"--type","file"], capture_output=True, text=True)' \
+            '    print("  rc=", r.returncode, r.stderr.strip()[:120])' \
+            '    if os.path.exists(out): print("  saved", os.path.getsize(out), "bytes ->", out)' \
+            > /tmp/rp_scripts/extract.py
 
-          # ── 4. If legacy worked, find attachment IDs and export ───────────────
+          # ── 4. Try xcresulttool get --legacy (Xcode 16+) ─────────────────────
+          echo "--- xcresulttool get --legacy ---"
+          xcrun xcresulttool get --path "$XCRESULT" --format json --legacy > /tmp/xcresult_full.json 2>/tmp/xcresult_err.txt || true
+          echo "JSON size: $(wc -c < /tmp/xcresult_full.json) bytes  stderr: $(cat /tmp/xcresult_err.txt)"
+
           if [ -s /tmp/xcresult_full.json ]; then
-            python3 << 'PYEOF'
-import json, subprocess, os, sys
-
-with open('/tmp/xcresult_full.json') as f:
-    data = json.load(f)
-
-def find_attachments(obj, results):
-    if isinstance(obj, dict):
-        if obj.get('_type', {}).get('_name') == 'ActionTestAttachment':
-            results.append(obj)
-        for v in obj.values():
-            find_attachments(v, results)
-    elif isinstance(obj, list):
-        for item in obj:
-            find_attachments(item, results)
-
-attachments = []
-find_attachments(data, attachments)
-print(f'Found {len(attachments)} attachments')
-
-os.makedirs('screenshots', exist_ok=True)
-for i, a in enumerate(attachments):
-    ref = a.get('payloadRef', {}).get('id', '')
-    name = a.get('name', f'attachment_{i}')
-    uti  = a.get('uniformTypeIdentifier', '')
-    print(f'  [{i}] ref={ref!r}  name={name!r}  uti={uti!r}')
-    if not ref:
-        continue
-    out = 'screenshots/paywall_screenshot.png' if i == 0 else f'screenshots/attachment_{i}.png'
-    r = subprocess.run([
-        'xcrun', 'xcresulttool', 'export',
-        '--path', 'build/uitest_results/results.xcresult',
-        '--id', ref,
-        '--output-path', out,
-        '--type', 'file'
-    ], capture_output=True, text=True)
-    print(f'    rc={r.returncode}  stdout={r.stdout.strip()}  stderr={r.stderr.strip()}')
-    if os.path.exists(out):
-        print(f'    saved: {os.path.getsize(out)} bytes → {out}')
-PYEOF
+            python3 /tmp/rp_scripts/extract.py "$XCRESULT"
           else
-            # ── 5. Fallback: use xcresulttool graph (Xcode 16 new API) ───────────
-            echo "--- --legacy returned empty; trying xcresulttool graph ---"
-            xcrun xcresulttool graph \
-              --path "$XCRESULT" \
-              --format json \
-              > /tmp/xcresult_graph.json 2>/tmp/xcresult_graph_err.txt || true
-            echo "graph JSON size: $(wc -c < /tmp/xcresult_graph.json) bytes"
-            echo "graph stderr: $(cat /tmp/xcresult_graph_err.txt)"
-
-            # ── 6. Last resort: find .png files directly inside xcresult ─────────
-            echo "--- Searching xcresult bundle for PNG files ---"
-            find "$XCRESULT" -name '*.png' 2>/dev/null | while read f; do
-              echo "  Found PNG: $f ($(wc -c < "$f") bytes)"
-            done
-            # Copy any found PNGs
-            mkdir -p screenshots
-            PNGS=( $(find "$XCRESULT" -name '*.png' 2>/dev/null) )
-            if [ ${#PNGS[@]} -gt 0 ]; then
-              cp "${PNGS[0]}" screenshots/paywall_screenshot.png
-              echo "Copied ${PNGS[0]} → screenshots/paywall_screenshot.png"
+            # ── 5. Fallback: search xcresult bundle directly for PNG/attachment ──
+            echo "--- legacy empty; searching xcresult bundle directly ---"
+            find "$XCRESULT" -name '*.png' 2>/dev/null | head -5
+            find "$XCRESULT" -path '*/Attachments/*' -type f 2>/dev/null | head -10
+            FIRST="$(find "$XCRESULT" \( -name '*.png' -o -path '*/Attachments/*' \) -type f 2>/dev/null | head -1)"
+            if [ -n "$FIRST" ]; then
+              cp "$FIRST" screenshots/paywall_screenshot.png
+              echo "Copied $FIRST -> screenshots/paywall_screenshot.png ($(wc -c < screenshots/paywall_screenshot.png) bytes)"
             else
-              # ── 7. Last last resort: find any binary attachment files ──────────
-              echo "--- Searching xcresult for Attachments dir ---"
-              find "$XCRESULT" -type d -name 'Attachments' 2>/dev/null
-              find "$XCRESULT" -path '*/Attachments/*' 2>/dev/null | head -20
-              FIRST_ATTACH="$(find "$XCRESULT" -path '*/Attachments/*' -type f 2>/dev/null | head -1)"
-              if [ -n "$FIRST_ATTACH" ]; then
-                cp "$FIRST_ATTACH" screenshots/paywall_screenshot.png
-                echo "Copied $FIRST_ATTACH → screenshots/paywall_screenshot.png"
-              fi
+              echo "No attachments found in xcresult bundle"
             fi
           fi
 
