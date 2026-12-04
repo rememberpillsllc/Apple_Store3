@@ -1,4 +1,161 @@
 workflows:
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Workflow 1 — Paywall Screenshot (for App Store Connect IAP review submission)
+  #
+  # Boots an iPhone 16 simulator, builds the app in Debug for simulator,
+  # launches it with -UI_TESTING_PAYWALL so the paywall renders immediately
+  # (bypasses real StoreKit fetch which fails in CI), waits 4 s, screenshots it,
+  # and saves the PNG as a build artifact.
+  #
+  # HOW TO USE:
+  #   1. Run this workflow on Codemagic (no signing required — simulator build).
+  #   2. Download paywall_screenshot.png from the Artifacts tab.
+  #   3. In App Store Connect → My Apps → RememberPills → In-App Purchases
+  #      → com.rememberpills.app.monthly → Edit → Screenshot for Review
+  #      → upload that PNG.
+  #   4. Submit the IAP for review, then upload Build 9 binary (from workflow 2).
+  # ─────────────────────────────────────────────────────────────────────────────
+  paywall_screenshot:
+    name: Paywall Screenshot (IAP Review)
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      vars:
+        XCODE_PROJECT: RememberPills.xcodeproj
+        XCODE_SCHEME: RememberPills
+        BUNDLE_ID: com.rememberpills.app
+        # iPhone 16 simulator — matches App Store Connect 6.7" display class.
+        # If this exact name is unavailable on the runner, the script falls back
+        # to the first available iPhone simulator.
+        SIM_NAME: "iPhone 16 Pro Max"
+      xcode: 26.0
+    scripts:
+      - name: Resolve Swift packages
+        script: |
+          set -e
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme  "$XCODE_SCHEME"
+
+      - name: Build app for simulator (Debug)
+        script: |
+          set -e
+          # Build for the simulator — no signing needed
+          xcodebuild build \
+            -project      "$XCODE_PROJECT" \
+            -scheme       "$XCODE_SCHEME"  \
+            -configuration Debug           \
+            -sdk          iphonesimulator  \
+            -derivedDataPath build/sim     \
+            CODE_SIGN_IDENTITY=""          \
+            CODE_SIGNING_REQUIRED=NO       \
+            CODE_SIGNING_ALLOWED=NO        \
+            | xcpretty || true
+
+          # Confirm the .app was produced
+          APP_PATH="$(find build/sim -name 'RememberPills.app' -not -path '*/Index.noindex/*' | head -1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: RememberPills.app not found in build/sim"
+            find build/sim -name '*.app' || true
+            exit 1
+          fi
+          echo "Built: $APP_PATH"
+          echo "$APP_PATH" > /tmp/rp_app_path.txt
+
+      - name: Boot simulator and capture paywall screenshot
+        script: |
+          set -e
+
+          APP_PATH="$(cat /tmp/rp_app_path.txt)"
+
+          # ── 1. Find or boot the target simulator ──────────────────────────────
+          SIM_UDID="$(xcrun simctl list devices available -j \
+            | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          target = '$SIM_NAME'
+          found = None
+          # Search all runtime buckets
+          for runtime, devices in data.get('devices', {}).items():
+              if 'iOS' not in runtime:
+                  continue
+              for d in devices:
+                  if d.get('isAvailable') and target.lower() in d.get('name','').lower():
+                      found = d['udid']
+                      break
+              if found:
+                  break
+          # Fallback: first available iPhone
+          if not found:
+              for runtime, devices in data.get('devices', {}).items():
+                  if 'iOS' not in runtime:
+                      continue
+                  for d in devices:
+                      if d.get('isAvailable') and 'iPhone' in d.get('name',''):
+                          found = d['udid']
+                          break
+                  if found:
+                      break
+          if found:
+              print(found)
+          else:
+              raise SystemExit('No available iPhone simulator found')
+          ")"
+
+          echo "Using simulator UDID: $SIM_UDID"
+
+          # ── 2. Boot the simulator (no-op if already booted) ──────────────────
+          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          # Wait for it to reach Booted state (up to 60 s)
+          for i in $(seq 1 30); do
+            STATE="$(xcrun simctl list devices -j \
+              | python3 -c "
+          import sys,json,os
+          d=json.load(sys.stdin)
+          udid=os.environ.get('SIM_UDID','$SIM_UDID')
+          for _,devs in d.get('devices',{}).items():
+              for dev in devs:
+                  if dev['udid']==udid:
+                      print(dev.get('state',''))
+          " 2>/dev/null || echo "Unknown")"
+            echo "  Simulator state: $STATE"
+            if [ "$STATE" = "Booted" ]; then break; fi
+            sleep 2
+          done
+          export SIM_UDID
+
+          # ── 3. Install the app ────────────────────────────────────────────────
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+
+          # ── 4. Launch with the paywall override flag ──────────────────────────
+          # -UI_TESTING_PAYWALL tells StoreManager to skip the real StoreKit fetch
+          # and immediately render PaywallView with a mock $1.99 price.
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL
+
+          # ── 5. Wait for the UI to settle ──────────────────────────────────────
+          sleep 4
+
+          # ── 6. Capture screenshot ─────────────────────────────────────────────
+          mkdir -p screenshots
+          xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png
+          echo "Screenshot saved: screenshots/paywall_screenshot.png"
+          ls -lh screenshots/paywall_screenshot.png
+
+          # ── 7. Shut simulator down ────────────────────────────────────────────
+          xcrun simctl shutdown "$SIM_UDID" || true
+
+    artifacts:
+      - screenshots/paywall_screenshot.png
+
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Workflow 2 — Production IPA → TestFlight (Build 9)
+  #
+  # Full signed build pushed to TestFlight. After running this:
+  #   • Go to App Store Connect → TestFlight and confirm Build 9 is processing.
+  #   • Then submit the app for review (along with the IAP from workflow 1).
+  # ─────────────────────────────────────────────────────────────────────────────
   rememberpills_ios:
     name: RememberPills iOS
     instance_type: mac_mini_m2
