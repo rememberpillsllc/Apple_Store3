@@ -14,23 +14,25 @@ final class PaywallScreenshotTests: XCTestCase {
         app.launch()
 
         // Wait up to 10 seconds for the paywall Subscribe button to appear.
-        // The button text matches what PaywallView renders.
         let subscribeButton = app.buttons.matching(
             NSPredicate(format: "label CONTAINS[c] 'subscribe' OR label CONTAINS[c] '$1.99' OR label CONTAINS[c] 'start' OR label CONTAINS[c] 'free trial'")
         ).firstMatch
 
         let appeared = subscribeButton.waitForExistence(timeout: 10)
 
-        // Take the screenshot regardless — if button didn't appear we still
-        // want to see what the screen looks like for debugging.
+        // Take the screenshot.
         let screenshot = XCUIScreen.main.screenshot()
+
+        // PRIMARY: Write PNG directly to /tmp so the CI script can copy it
+        // regardless of xcresult attachment format changes in Xcode 26.
+        let tmpURL = URL(fileURLWithPath: "/tmp/paywall_screenshot.png")
+        try? screenshot.pngRepresentation.write(to: tmpURL)
+
+        // SECONDARY: Also attach to xcresult the standard way (belt + suspenders).
         let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = "paywall_screenshot"
         attachment.lifetime = .keepAlways
         add(attachment)
-
-        // Also save via simctl io for the artifact path the YAML expects
-        // (we do this from the YAML after the test; the attachment above is backup)
 
         XCTAssertTrue(appeared, "Paywall subscribe button did not appear within 10s")
     }
