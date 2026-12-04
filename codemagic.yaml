@@ -103,15 +103,19 @@ workflows:
 
           echo "Using simulator UDID: $SIM_UDID"
 
-          # ── 2. Boot the simulator ─────────────────────────────────────────────
-          # We do NOT use `open -a Simulator` or `simctl launch` because on
-          # headless CI the request gets denied by SBMainWorkspace (SpringBoard).
-          # Instead we boot the device, install the .app, then run the binary
-          # directly with `simctl spawn` — bypasses SpringBoard entirely.
-          xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+          # ── 2. Open Simulator.app and wait until it's truly ready ─────────────
+          # The key: we can't just sleep — we must poll until the Simulator
+          # process and its SpringBoard are actually accepting connections.
+          # Strategy: open Simulator, boot our device, then poll simctl
+          # until the device shows Booted AND we can query its environment
+          # (which confirms the runtime is fully up and accepting RPC).
 
-          # Wait up to 60 s for Booted state
-          for i in $(seq 1 30); do
+          open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID"
+          echo "Opened Simulator.app targeting $SIM_UDID"
+
+          # Wait up to 120s for the device to reach Booted
+          BOOTED=false
+          for i in $(seq 1 60); do
             STATE="$(xcrun simctl list devices -j \
               | python3 -c "
           import sys,json
@@ -121,40 +125,62 @@ workflows:
                   if dev['udid']=='$SIM_UDID':
                       print(dev.get('state',''))
           " 2>/dev/null || echo "Unknown")"
-            echo "  Simulator state ($i/30): $STATE"
-            if [ "$STATE" = "Booted" ]; then break; fi
+            echo "  State ($i/60): $STATE"
+            if [ "$STATE" = "Booted" ]; then
+              BOOTED=true
+              break
+            fi
             sleep 2
           done
 
-          # Extra settle time for the runtime to be fully ready
+          if [ "$BOOTED" = "false" ]; then
+            echo "ERROR: Simulator never reached Booted state"
+            exit 1
+          fi
+
+          # Now poll until SpringBoard is actually ready to accept app launches.
+          # We test by checking if the SpringBoard process appears in launchctl.
+          echo "Waiting for SpringBoard to be ready..."
+          for i in $(seq 1 30); do
+            SB=$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null \
+              | grep -c "SpringBoard" || true)
+            echo "  SpringBoard check ($i/30): count=$SB"
+            if [ "$SB" -gt "0" ]; then
+              echo "SpringBoard is ready."
+              break
+            fi
+            sleep 2
+          done
+
+          # Extra grace period for SBMainWorkspace to fully initialize
           sleep 5
 
           # ── 3. Install the app ────────────────────────────────────────────────
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          echo "App installed."
 
-          # ── 4. Run the app binary directly via simctl spawn ───────────────────
-          # spawn runs in the booted device's process space without going through
-          # SpringBoard/SBMainWorkspace, so the headless denial never fires.
-          # We pass -UI_TESTING_PAYWALL so StoreManager skips the real network
-          # call and immediately sets isPurchased=false + displayPriceOverride.
-          APP_BINARY="$APP_PATH/RememberPills"
-          echo "Spawning binary: $APP_BINARY"
-          xcrun simctl spawn "$SIM_UDID" "$APP_BINARY" -UI_TESTING_PAYWALL &
-          SPAWN_PID=$!
-          echo "Spawn PID: $SPAWN_PID"
+          # ── 4. Launch with paywall override flag ──────────────────────────────
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -UI_TESTING_PAYWALL
+          echo "App launched with -UI_TESTING_PAYWALL"
 
-          # ── 5. Wait for SwiftUI paywall to render ─────────────────────────────
-          echo "Waiting 15s for SwiftUI paywall to render..."
-          sleep 15
+          # ── 5. Poll until app process appears, then wait for SwiftUI render ──
+          for i in $(seq 1 30); do
+            RUNNING=$(xcrun simctl spawn "$SIM_UDID" launchctl list 2>/dev/null \
+              | grep -c "com.rememberpills.app" || true)
+            echo "  App process ($i/30): running=$RUNNING"
+            if [ "$RUNNING" -gt "0" ]; then break; fi
+            sleep 1
+          done
+          echo "Waiting 12s for SwiftUI paywall to render..."
+          sleep 12
 
           # ── 6. Capture screenshot ─────────────────────────────────────────────
           mkdir -p screenshots
           xcrun simctl io "$SIM_UDID" screenshot screenshots/paywall_screenshot.png
-          echo "Screenshot saved: screenshots/paywall_screenshot.png"
+          echo "Screenshot saved:"
           ls -lh screenshots/paywall_screenshot.png
 
           # ── 7. Clean up ───────────────────────────────────────────────────────
-          kill $SPAWN_PID 2>/dev/null || true
           xcrun simctl shutdown "$SIM_UDID" || true
 
     artifacts:
